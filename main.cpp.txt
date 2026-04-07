@@ -1,0 +1,1700 @@
+/**
+ * Hill Climb Racing 2D — QNX 8.0 Native
+ * Raspberry Pi 5 | C++17 | QNX Screen API | Software Rendering
+ * NO SDL2 — direct QNX screen_* API + CPU framebuffer
+ *
+ * Controls:
+ *   D / RIGHT  → Gas (accelerate)
+ *   A / LEFT   → Brake / reverse
+ *   R          → Restart (after crash)
+ *   ESC        → Quit
+ *
+ * ── Fix log vs original ────────────────────────────────────────────────────
+ *  1. Physics dt handling: forces no longer double-multiplied by dt²
+ *  2. Suspension damping: velocity-based (not delta-offset/dt) → stable
+ *  3. Angular torque integrated correctly with inertia and dt
+ *  4. BODY_DAMPING converted to per-second value (powf applied properly)
+ *  5. Car spawned ON terrain, not 100px above → no violent spawn bounce
+ *  6. Terrain Y axis unified: positive = down (screen space throughout)
+ *  7. Suspension offset meaning is consistent (compression = positive)
+ *  8. Camera Y tracks correctly with screen-space Y axis
+ *  9. Keyboard input uses correct QNX Screen API flags
+ * 10. FUEL_IDLE removed — fuel only burns under throttle
+ * 11. Wheel traction capped to prevent tunnelling at high speeds
+ * 12. Ground clamp prevents chassis from passing through terrain
+ * ───────────────────────────────────────────────────────────────────────────
+ */
+
+#include <screen/screen.h>
+#include <sys/keycodes.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <algorithm>
+#include <deque>
+#include <sys/time.h>
+
+// ─── Screen ───────────────────────────────────────────────────────────────────
+static const int SCR_W = 1280;
+static const int SCR_H = 720;
+
+// ─── Physics constants ────────────────────────────────────────────────────────
+static const float PI_F          = 3.14159265f;
+static const float GRAVITY       = 380.0f;    // px/s²
+static const float ENGINE_FORCE  = 11000.0f;  // enough for steep hills
+static const float BRAKE_FORCE   = 4000.0f;
+static const float MAX_SPEED     = 700.0f;    // px/s horizontal cap
+static const float WHEEL_RADIUS  = 28.0f;
+static const float BODY_W        = 52.0f;     // half-width of chassis
+static const float BODY_H        = 22.0f;     // half-height of chassis
+static const float WHEELBASE_F   = 48.0f;     // front wheel x-offset from chassis centre
+static const float WHEELBASE_R   = -48.0f;    // rear wheel x-offset
+static const float WHEEL_YOFF    = 20.0f;     // wheel attach Y below chassis centre
+// Suspension (spring-damper)
+static const float SUSP_REST     = 42.0f;     // longer travel = smoother
+static const float SUSP_K        = 280.0f;    // K*comp*2wheels = GRAVITY at ~8px comp
+static const float SUSP_B        = 80.0f;     // vel-based damping, no delta/dt instability
+static const float SUSP_MIN      = 8.0f;
+static const float SUSP_MAX      = 68.0f;
+// Angular
+static const float INERTIA       = 18000.0f;  // lower = follows terrain better
+static const float ANG_DAMP      = 3.5f;      // more damping = controlled tilt
+static const float FLIP_TIME     = 2.8f;      // more time to correct a flip
+static const float FLIP_ANGLE    = 2.0f;      // radians past horizontal = flipping
+// Friction / traction
+static const float GROUND_DRAG   = 0.6f;      // low drag
+static const float AIR_DRAG      = 0.4f;      // per-second drag in air
+static const float TRACTION      = 0.96f;     // high traction = no sliding back
+// Terrain
+static const float CHUNK_W       = 220.0f;
+static const int   CHUNK_PTS     = 7;
+static const int   AHEAD_CHUNKS  = 20;
+static const int   BEHIND_CHUNKS = 6;
+static const int   START_FLAT    = 8;         // flat chunks at start
+// Fuel
+static const float FUEL_MAX      = 100.0f;
+static const float FUEL_RATE     = 4.5f;      // per second under full throttle
+
+// ─── Colours ──────────────────────────────────────────────────────────────────
+struct Col { uint8_t r, g, b, a = 255; };
+static uint32_t C(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
+    // QNX Screen RGBX8888: byte order R G B X in memory = 0xXXBBGGRR on LE
+    // Actually screen_format RGBX8888 stores as R at lowest addr:
+    // pixel word = (X<<24)|(B<<16)|(G<<8)|R  on little-endian aarch64
+    return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | r;
+}
+static uint32_t C(Col c) { return C(c.r, c.g, c.b, c.a); }
+static uint8_t lerp8(uint8_t a, uint8_t b, float t) {
+    return (uint8_t)(a + (b - a) * t);
+}
+
+static const Col SKY_T  = {8,   8,   35, 255};  // deep night top
+static const Col SKY_B  = {18,  18,  60, 255};  // deep night bottom
+static const Col GRASS  = {20,   65,  20, 255};  // dark night grass
+static const Col DIRT   = { 45,  32,  18, 255};  // dark night dirt
+static const Col HILL1  = {15,   45,  15, 255};  // dark hill silhouette
+static const Col HILL2  = {48,  110,  38, 255};
+static const Col CBODY  = {210,  68,  42, 255};   // car body
+static const Col CCAB   = {175,  48,  28, 255};   // cabin
+static const Col CGLASS = {148, 210, 255, 200};
+static const Col CWHEEL = { 38,  38,  38, 255};
+static const Col CSPOKE = { 85,  85,  85, 255};
+static const Col CSUSP  = { 80,  80,  80, 255};
+static const Col CCOIN  = {240, 200,  50, 255};
+static const Col CFUEL  = { 65, 195, 110, 255};
+static const Col CSMOKE = {155, 150, 145, 180};
+static const Col CTXT   = {255, 248, 228, 255};
+static const Col CMUTE  = {170, 158, 132, 255};
+
+// ─── Framebuffer helpers ──────────────────────────────────────────────────────
+static uint32_t* FB  = nullptr;
+static int       FBS = 0;   // stride in pixels
+
+static inline void spx(int x, int y, uint32_t c) {
+    if ((unsigned)x < (unsigned)SCR_W && (unsigned)y < (unsigned)SCR_H)
+        FB[y * FBS + x] = c;
+}
+// Alpha blend pixel
+static void spxa(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if ((unsigned)x >= (unsigned)SCR_W || (unsigned)y >= (unsigned)SCR_H) return;
+    uint32_t& d = FB[y * FBS + x];
+    float f = a / 255.0f;
+    uint8_t dr = d & 0xFF, dg = (d >> 8) & 0xFF, db = (d >> 16) & 0xFF;
+    d = C((uint8_t)(dr + (r - dr) * f),
+          (uint8_t)(dg + (g - dg) * f),
+          (uint8_t)(db + (b - db) * f));
+}
+static void fillRect(int x, int y, int w, int h, uint32_t c) {
+    for (int row = y; row < y + h; row++)
+        for (int col = x; col < x + w; col++)
+            spx(col, row, c);
+}
+static void drawRect(int x, int y, int w, int h, uint32_t c) {
+    for (int i = x; i < x + w; i++) { spx(i, y, c); spx(i, y + h - 1, c); }
+    for (int i = y; i < y + h; i++) { spx(x, i, c); spx(x + w - 1, i, c); }
+}
+static void fillCircle(int cx, int cy, int r, uint32_t c) {
+    for (int dy = -r; dy <= r; dy++) {
+        int dx = (int)sqrtf((float)(r * r - dy * dy));
+        for (int x = cx - dx; x <= cx + dx; x++) spx(x, cy + dy, c);
+    }
+}
+static void drawLine(int x0, int y0, int x1, int y1, uint32_t c) {
+    int dx = abs(x1 - x0), dy = abs(y1 - y0);
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy;
+    for (;;) {
+        spx(x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+// Thick line (3px)
+static void drawLineThick(int x0, int y0, int x1, int y1, uint32_t c) {
+    drawLine(x0,   y0,   x1,   y1,   c);
+    drawLine(x0+1, y0,   x1+1, y1,   c);
+    drawLine(x0,   y0+1, x1,   y1+1, c);
+}
+
+// ─── Bitmap font (5×7, ASCII 32-126) ─────────────────────────────────────────
+static const uint8_t FONT[][5] = {
+    {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},
+    {0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},
+    {0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},
+    {0x08,0x2A,0x1C,0x2A,0x08},{0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},
+    {0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},
+    {0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},
+    {0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},
+    {0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+    {0x00,0x08,0x14,0x22,0x41},{0x14,0x14,0x14,0x14,0x14},
+    {0x41,0x22,0x14,0x08,0x00},{0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},
+    {0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},
+    {0x7F,0x09,0x09,0x01,0x01},{0x3E,0x41,0x41,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},
+    {0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x04,0x02,0x7F},
+    {0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},
+    {0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},
+    {0x1F,0x20,0x40,0x20,0x1F},{0x7F,0x20,0x18,0x20,0x7F},
+    {0x63,0x14,0x08,0x14,0x63},{0x03,0x04,0x78,0x04,0x03},
+    {0x61,0x51,0x49,0x45,0x43},{0x00,0x00,0x7F,0x41,0x41},
+    {0x02,0x04,0x08,0x10,0x20},{0x41,0x41,0x7F,0x00,0x00},
+    {0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+    {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},
+    {0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
+    {0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},
+    {0x08,0x7E,0x09,0x01,0x02},{0x08,0x54,0x54,0x54,0x3C},
+    {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},
+    {0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+    {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},
+    {0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+    {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},
+    {0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+    {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x40,0x3C},
+    {0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+    {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},
+    {0x44,0x64,0x54,0x4C,0x44}
+};
+static void drawChar(int x, int y, char ch, uint32_t col, int scale = 2) {
+    int idx = (int)ch - 32;
+    if (idx < 0 || idx >= (int)(sizeof(FONT) / 5)) return;
+    for (int col2 = 0; col2 < 5; col2++) {
+        uint8_t bits = FONT[idx][col2];
+        for (int row = 0; row < 7; row++)
+            if (bits & (1 << row))
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++)
+                        spx(x + col2 * scale + sx, y + row * scale + sy, col);
+    }
+}
+static void drawStr(int x, int y, const char* s, uint32_t col, int scale = 2) {
+    for (; *s; s++, x += (5 + 1) * scale) drawChar(x, y, *s, col, scale);
+}
+static int strWidth(const char* s, int scale = 2) {
+    return (int)strlen(s) * (5 + 1) * scale;
+}
+
+// ─── Math helpers ─────────────────────────────────────────────────────────────
+struct V2 {
+    float x = 0, y = 0;
+    V2 operator+(V2 b) const { return {x+b.x, y+b.y}; }
+    V2 operator-(V2 b) const { return {x-b.x, y-b.y}; }
+    V2 operator*(float s) const { return {x*s, y*s}; }
+    V2& operator+=(V2 b) { x+=b.x; y+=b.y; return *this; }
+};
+static float dot(V2 a, V2 b) { return a.x*b.x + a.y*b.y; }
+static float vlen(V2 v) { return sqrtf(v.x*v.x + v.y*v.y); }
+static V2 vrot(V2 v, float a) {
+    float ca = cosf(a), sa = sinf(a);
+    return {v.x*ca - v.y*sa, v.x*sa + v.y*ca};
+}
+static V2 vnorm(V2 v) { float l = vlen(v); return l > 0 ? v * (1.0f/l) : V2{0,0}; }
+static float clampf(float v, float lo, float hi) { return v<lo?lo:v>hi?hi:v; }
+static float lerpf(float a, float b, float t) { return a + (b-a)*t; }
+
+// ─── Terrain ──────────────────────────────────────────────────────────────────
+// Y axis: positive = DOWN (screen space). Terrain y values are screen-space Y.
+// Typical ground: y = 400-600. Hills: lower y value = higher on screen.
+struct TPoint { float x, y; };
+
+// ─── Difficulty tiers (distance-based) ───────────────────────────────────────
+struct DiffTier {
+    float startM;    // distance in metres where tier begins
+    float maxDelta;  // max height change per terrain segment (px)
+    float uphillBias;// extra upward push per segment (px)
+    float minY;      // min terrain Y (higher on screen = smaller Y = taller hill)
+    float maxY;      // max terrain Y
+    const char* name;
+};
+static const DiffTier TIERS[] = {
+    //  startM  maxDelta  bias  minY   maxY  name
+    {    0.0f,    0.0f,  0.0f, 410.0f, 430.0f, "FLAT"    },  // 0-100m
+    {  100.0f,   12.0f,  1.0f, 380.0f, 460.0f, "EASY"    },  // 100-300m
+    {  300.0f,   22.0f,  2.5f, 350.0f, 480.0f, "MEDIUM"  },  // 300-600m
+    {  600.0f,   35.0f,  4.5f, 310.0f, 500.0f, "HARD"    },  // 600-1000m
+    { 1000.0f,   50.0f,  7.0f, 270.0f, 510.0f, "EXTREME" },  // 1000m+
+};
+static const int NUM_TIERS = 5;
+
+class Terrain {
+    int   rng = 0, chunkIdx = 0;
+    float nextX = 0, prevY = 0;
+
+    float lcg(float lo, float hi) {
+        rng = rng * 1664525 + 1013904223;
+        float t = (float)((unsigned)rng & 0xFFFF) / 65535.0f;
+        return lo + t * (hi - lo);
+    }
+
+    void smooth(int start, int end, int passes = 2) {
+        for (int p = 0; p < passes; p++) {
+            for (int i = start + 1; i < end - 1 && i < (int)pts.size() - 1; i++) {
+                pts[i].y = pts[i-1].y * 0.25f + pts[i].y * 0.5f + pts[i+1].y * 0.25f;
+            }
+        }
+    }
+
+    // Get difficulty tier for a given distance in metres
+    const DiffTier& tierForDist(float distM) const {
+        for (int i = NUM_TIERS - 1; i >= 0; i--)
+            if (distM >= TIERS[i].startM) return TIERS[i];
+        return TIERS[0];
+    }
+
+    // Smooth blend between tiers — returns interpolated values
+    void tierParams(float distM,
+                    float& outMaxDelta, float& outBias,
+                    float& outMinY,     float& outMaxY) const {
+        // Find which two tiers we are between and blend over 50m transition
+        int curIdx = 0;
+        for (int i = NUM_TIERS - 1; i >= 0; i--)
+            if (distM >= TIERS[i].startM) { curIdx = i; break; }
+
+        const DiffTier& cur  = TIERS[curIdx];
+        const DiffTier& next = TIERS[std::min(curIdx + 1, NUM_TIERS - 1)];
+
+        // Blend over 50m after tier boundary
+        float blendZone = 50.0f;
+        float t = clampf((distM - cur.startM) / blendZone, 0.0f, 1.0f);
+        // Smooth step for natural transition
+        t = t * t * (3.0f - 2.0f * t);
+
+        outMaxDelta = lerpf(cur.maxDelta,  next.maxDelta,  t);
+        outBias     = lerpf(cur.uphillBias,next.uphillBias,t);
+        outMinY     = lerpf(cur.minY,      next.minY,      t);
+        outMaxY     = lerpf(cur.maxY,      next.maxY,      t);
+    }
+
+public:
+    std::deque<TPoint> pts;
+
+    // Current difficulty name (updated each addChunk)
+    const char* currentTierName = "FLAT";
+
+    // Expose difficulty level 0-4 for HUD colour
+    int currentTierIdx = 0;
+
+    void addChunk(bool flat = false) {
+        static const int   PTS = 4;
+        static const float dx  = CHUNK_W / PTS;
+
+        // Convert chunkIdx to approximate distance in metres
+        // worldX of this chunk = chunkIdx * CHUNK_W, dist = worldX / 80
+        float distM = (chunkIdx * CHUNK_W) / 80.0f;
+
+        float maxDelta, uphillBias, minY, maxY;
+        if (flat) {
+            maxDelta = 0; uphillBias = 0; minY = 410; maxY = 430;
+        } else {
+            tierParams(distM, maxDelta, uphillBias, minY, maxY);
+        }
+
+        // Update HUD tier info
+        for (int i = NUM_TIERS - 1; i >= 0; i--) {
+            if (distM >= TIERS[i].startM) {
+                currentTierName = TIERS[i].name;
+                currentTierIdx  = i;
+                break;
+            }
+        }
+
+        int insertStart = (int)pts.size();
+
+        for (int i = 0; i < PTS; i++) {
+            float dy = flat ? 0.0f : lcg(-maxDelta, maxDelta) + uphillBias;
+            float ny = clampf(prevY + dy, minY, maxY);
+            pts.push_back({nextX + dx * (i + 1), ny});
+            prevY = ny;
+        }
+        nextX += CHUNK_W;
+        chunkIdx++;
+
+        if (!flat && (int)pts.size() > 4) {
+            int smoothStart = std::max(0, insertStart - 2);
+            smooth(smoothStart, (int)pts.size(), 3);
+            for (int i = insertStart; i < (int)pts.size(); i++)
+                pts[i].y = clampf(pts[i].y, minY, maxY);
+            prevY = pts.back().y;
+        }
+    }
+
+    void init(int seed) {
+        rng = seed; chunkIdx = 0; pts.clear();
+        prevY = 420.0f; nextX = 0.0f;
+        currentTierName = "FLAT"; currentTierIdx = 0;
+        pts.push_back({0.0f, prevY});
+        for (int i = 0; i < 8;            i++) addChunk(true);
+        for (int i = 0; i < AHEAD_CHUNKS; i++) addChunk();
+    }
+
+    void ensure(float worldX) {
+        while (nextX < worldX + CHUNK_W * (AHEAD_CHUNKS / 2))
+            addChunk();
+        while (pts.size() > 2 && pts[1].x < worldX - CHUNK_W * BEHIND_CHUNKS)
+            pts.pop_front();
+    }
+
+    // Returns screen-space Y of terrain surface at world X
+    float yAt(float wx) const {
+        if (pts.empty()) return 420.0f;
+        // Fast path for out-of-range
+        if (wx <= pts.front().x) return pts.front().y;
+        if (wx >= pts.back().x)  return pts.back().y;
+        for (int i = 0; i + 1 < (int)pts.size(); i++) {
+            if (pts[i].x <= wx && pts[i+1].x >= wx) {
+                float t = (wx - pts[i].x) / (pts[i+1].x - pts[i].x);
+                return lerpf(pts[i].y, pts[i+1].y, t);
+            }
+        }
+        return pts.back().y;
+    }
+
+    // Returns surface tangent — averaged over a wider window to avoid
+    // per-segment jitter that causes sudden force direction changes
+    V2 tangentAt(float wx) const {
+        // Find the segment
+        for (int i = 0; i + 1 < (int)pts.size(); i++) {
+            if (pts[i].x <= wx && pts[i+1].x >= wx) {
+                // Average with neighbours for a smoother normal
+                float y0 = (i > 0)                    ? pts[i-1].y : pts[i].y;
+                float x0 = (i > 0)                    ? pts[i-1].x : pts[i].x;
+                float y2 = (i+2 < (int)pts.size())    ? pts[i+2].y : pts[i+1].y;
+                float x2 = (i+2 < (int)pts.size())    ? pts[i+2].x : pts[i+1].x;
+                // Use wide-span tangent (skip one point each side)
+                V2 d = {x2 - x0, y2 - y0};
+                return vnorm(d);
+            }
+        }
+        return {1.0f, 0.0f};
+    }
+
+    // Returns surface normal (pointing upward in screen space)
+    V2 normalAt(float wx) const {
+        V2 t = tangentAt(wx);
+        return {t.y, -t.x};
+    }
+};
+
+// ─── Pickup ───────────────────────────────────────────────────────────────────
+enum class PType { COIN, FUEL };
+struct Pickup {
+    V2 pos; PType type; bool collected = false; float bobPhase = 0;
+};
+
+// ─── Particle ─────────────────────────────────────────────────────────────────
+struct Particle {
+    V2 pos, vel; float life, maxLife; Col col; bool alive = true;
+    void update(float dt) {
+        pos += vel * dt;
+        vel.y += 500.0f * dt;   // gravity on particles
+        vel.x *= (1.0f - 1.5f * dt);
+        life -= dt;
+        if (life <= 0) alive = false;
+    }
+};
+
+// ─── Car ─────────────────────────────────────────────────────────────────────
+//
+// Coordinate system: screen space. X right, Y down.
+// Car angle: 0 = upright. Positive = rotating clockwise (right side tips down).
+// Wheels attach below chassis. In local space: +Y = down = toward ground.
+//
+struct WheelState {
+    float suspComp = 0.0f;   // current compression (0 = at rest, + = compressed)
+    float suspVel  = 0.0f;   // compression velocity (for damping)
+    float spinAngle = 0.0f;  // visual rotation
+    float spinRate  = 0.0f;  // rad/s
+    V2    contactPos;         // world position of contact point
+    bool  onGround = false;
+};
+
+class Car {
+public:
+    V2    pos;          // chassis centre, world/screen space
+    V2    vel;          // chassis velocity (px/s)
+    float angle  = 0;  // chassis angle (radians)
+    float angVel = 0;  // angular velocity (rad/s)
+    float fuel   = FUEL_MAX;
+    float flipTimer  = 0;
+    float spawnGrace = 0;  // immunity timer after spawn
+    float maxX   = 0;
+    bool  dead   = false;
+
+    WheelState rearW, frontW;
+
+    // Local-space wheel attachment points
+    static constexpr float WX_REAR  = -48.0f;
+    static constexpr float WX_FRONT =  48.0f;
+    static constexpr float WY_OFF   =  26.0f;  // BODY_H(22) + 4 — below chassis centre
+
+    void init(V2 startPos) {
+        pos = startPos; vel = {0, 0};
+        angle = 0; angVel = 0; fuel = FUEL_MAX;
+        flipTimer = 0; maxX = startPos.x; dead = false;
+        spawnGrace = 2.5f;  // seconds of immunity after spawn
+        rearW = {}; frontW = {};
+    }
+
+    // Convert local → world position
+    V2 localToWorld(float lx, float ly) const {
+        return pos + vrot({lx, ly}, angle);
+    }
+
+    // ── Per-wheel physics ────────────────────────────────────────────────────
+    // Returns: [outForce applied to chassis, outTorque about chassis centre]
+    // attach: wheel attachment point in local space
+    // wstate: mutable wheel state
+    // gas/brake: input flags
+    struct WheelResult { V2 force; float torque; };
+
+    WheelResult resolveWheel(WheelState& ws,
+                              float attachLX, float attachLY,
+                              const Terrain& ter,
+                              bool driving, bool braking,
+                              float dt,
+                              float driveScale = 1.0f) {
+        // ── Wheel world position ─────────────────────────────────────────────
+        V2 attachW  = localToWorld(attachLX, attachLY);
+        // Suspension hangs straight down from attachment (ignores chassis tilt for
+        // ground contact — simpler and more stable than tilted suspension)
+        float wheelWorldX = attachW.x;
+        float wheelWorldY = attachW.y + (SUSP_REST - ws.suspComp);
+
+        float groundY = ter.yAt(wheelWorldX);
+        float pen     = (wheelWorldY + WHEEL_RADIUS) - groundY;
+
+        WheelResult res = {{0, 0}, 0};
+        ws.onGround = (pen >= -2.0f);
+
+        if (ws.onGround) {
+            ws.contactPos = {wheelWorldX, groundY - WHEEL_RADIUS};
+
+            // ── Suspension spring ─────────────────────────────────────────────
+            // Compression = how far wheel is pushed up from rest position
+            // Positive comp = wheel pushed up = spring compressed = pushes chassis up
+            float comp = clampf(pen, 0.0f, SUSP_REST - SUSP_MIN);
+            ws.suspComp = comp;
+
+            // Spring force: F = k * compression (pushes chassis upward = negative Y)
+            float springF = SUSP_K * comp;
+
+            // Damper: use chassis downward velocity directly — NO delta/dt division
+            // This is the key fix — delta/dt creates instability at small dt
+            float dampF = SUSP_B * clampf(vel.y, 0.0f, 500.0f);
+
+            // Total upward force — capped to prevent launch
+            float totalF = clampf(springF + dampF, 0.0f, GRAVITY * 3.0f);
+            res.force.y  = -totalF;   // upward
+
+            // ── Drive / brake / reverse ───────────────────────────────────────
+            V2    tangent = ter.tangentAt(wheelWorldX);
+            float vAlong  = dot(vel, tangent);
+
+            if (driving && fuel > 0) {
+                res.force += tangent * (ENGINE_FORCE * driveScale);
+            }
+            if (braking) {
+                if (vAlong > 15.0f) {
+                    res.force += tangent * (-BRAKE_FORCE * driveScale);
+                } else {
+                    // Reverse
+                    res.force += tangent * (-ENGINE_FORCE * 0.7f * driveScale);
+                }
+            }
+
+            // ── Traction: resist motion perpendicular to surface ─────────────
+            V2    normal = ter.normalAt(wheelWorldX);
+            float vNorm  = dot(vel, normal);
+            if (vNorm > 0)
+                res.force += normal * (-vNorm * TRACTION * 200.0f);
+
+            // ── Torque: differential force between wheels tilts chassis ───────
+            V2 lever   = attachW - pos;
+            res.torque = lever.x * res.force.y - lever.y * res.force.x;
+
+            ws.spinRate = dot(vel, tangent) / WHEEL_RADIUS;
+
+        } else {
+            // In air: spring extends back to rest
+            ws.contactPos = {wheelWorldX, wheelWorldY};
+            ws.suspComp   = clampf(ws.suspComp - SUSP_K * 0.01f * dt, 0.0f, SUSP_REST);
+        }
+
+        ws.spinAngle += ws.spinRate * dt;
+        return res;
+    }
+
+    void update(float dt, const Terrain& ter, bool gas, bool brake,
+                std::vector<Particle>& parts) {
+
+        if (dead) return;
+
+        // Tick spawn grace period
+        if (spawnGrace > 0) spawnGrace -= dt;
+
+        // ── Wheel physics ────────────────────────────────────────────────────
+        // Rear = full drive, front = 60% — prevents wheelie/oversteer
+        auto rr = resolveWheel(rearW,  WX_REAR,  WY_OFF, ter, gas, brake, dt, 1.0f);
+        auto fr = resolveWheel(frontW, WX_FRONT, WY_OFF, ter, gas, brake, dt, 0.6f);
+
+        bool onGround = rearW.onGround || frontW.onGround;
+
+        // ── Forces on chassis ─────────────────────────────────────────────────
+        V2    totalForce  = rr.force + fr.force;
+        float totalTorque = (rr.torque + fr.torque) / INERTIA;
+
+        // Gravity
+        totalForce.y += GRAVITY;
+
+        // Horizontal drag
+        float drag = onGround ? GROUND_DRAG : AIR_DRAG;
+        totalForce.x -= vel.x * drag;
+
+        // ── Integrate ─────────────────────────────────────────────────────────
+        vel   += totalForce * dt;
+        vel.x  = clampf(vel.x, -MAX_SPEED, MAX_SPEED);
+        // Clamp vertical velocity to prevent tunnelling on large dt spikes
+        vel.y  = clampf(vel.y, -800.0f, 800.0f);
+        pos   += vel * dt;
+
+        // ── Angular ───────────────────────────────────────────────────────────
+        angVel += totalTorque * dt;
+        angVel  = clampf(angVel, -5.0f, 5.0f);
+
+        if (onGround) {
+            angVel *= powf(0.02f, dt);  // snap to terrain angle when grounded
+            // Pull chassis angle toward terrain slope
+            float terrAngle = atan2f(ter.tangentAt(pos.x).y, ter.tangentAt(pos.x).x);
+            float diff = terrAngle - angle;
+            while (diff >  PI_F) diff -= 2*PI_F;
+            while (diff < -PI_F) diff += 2*PI_F;
+            angVel += diff * 20.0f * dt;
+            angle  += diff * 8.0f  * dt;
+        } else {
+            angVel *= powf(0.6f, dt);   // gentle air damping
+        }
+
+        angle += angVel * dt;
+        while (angle >  PI_F) angle -= 2*PI_F;
+        while (angle < -PI_F) angle += 2*PI_F;
+
+        // ── Ground clamp — last resort against tunnelling ─────────────────────
+        // Only applies if suspension has fully compressed and car still clips
+        for (float csx : {WX_REAR, 0.0f, WX_FRONT}) {
+            float wxc = pos.x + csx;   // wheel X in world space (approx, angle ignored)
+            float gyc = ter.yAt(wxc);
+            // Wheel bottom Y = attachment Y + (REST - comp) + WHEEL_R
+            float attY = pos.y + WY_OFF;
+            float wbY  = attY + (SUSP_REST - (csx < 0 ? rearW.suspComp : frontW.suspComp)) + WHEEL_RADIUS;
+            if (wbY > gyc + 2.0f) {
+                float push = wbY - gyc;
+                pos.y -= push * 0.8f;
+                if (vel.y > 0) vel.y *= 0.1f;
+            }
+        }
+
+        // ── Fuel ──────────────────────────────────────────────────────────────
+        // Only burn fuel when moving — prevents rapid drain when stuck
+        if (gas && onGround && fuel > 0 && fabsf(vel.x) > 5.0f)
+            fuel = clampf(fuel - FUEL_RATE * dt, 0, FUEL_MAX);
+        else if (gas && fuel > 0)  // burn slower when not moving
+            fuel = clampf(fuel - FUEL_RATE * 0.25f * dt, 0, FUEL_MAX);
+
+        // ── Exhaust particles ─────────────────────────────────────────────────
+        if (gas && fuel > 0 && rand() % 4 == 0) {
+            V2 exhaust = localToWorld(-BODY_W - 4, BODY_H * 0.4f);
+            Particle p;
+            p.pos = exhaust;
+            p.vel = {-60.0f + (float)(rand()%40), -(float)(rand()%30 + 5)};
+            p.life = p.maxLife = 0.35f;
+            p.col = CSMOKE;
+            p.alive = true;
+            parts.push_back(p);
+        }
+
+        // Dirt kick from rear wheel
+        if (gas && rearW.onGround && vel.x < 80 && rand() % 4 == 0) {
+            Particle p;
+            // Spawn dirt at ground level below rear wheel
+            p.pos = {rearW.contactPos.x, ter.yAt(rearW.contactPos.x)};
+            p.vel = {-40.0f - (float)(rand()%60), -(float)(rand()%80 + 20)};
+            p.life = p.maxLife = 0.3f;
+            p.col = DIRT;
+            parts.push_back(p);
+        }
+
+        // ── Flip detection ────────────────────────────────────────────────────
+        float na = angle;
+        while (na >  PI_F) na -= 2*PI_F;
+        while (na < -PI_F) na += 2*PI_F;
+        bool upsideDown    = fabsf(na) > 2.80f;
+        bool stillSpinning = fabsf(angVel) > 0.5f;
+        bool flipping      = upsideDown || (fabsf(na) > 2.2f && stillSpinning);
+        if (flipping) {
+            flipTimer += dt;
+            if (flipTimer >= FLIP_TIME && spawnGrace <= 0) { dead = true; }
+        } else {
+            flipTimer = clampf(flipTimer - dt * 4, 0, FLIP_TIME);
+        }
+
+        if (pos.x > maxX) maxX = pos.x;
+    }
+};
+
+// ─── Game ─────────────────────────────────────────────────────────────────────
+class Game {
+public:
+    // QNX Screen objects
+    screen_context_t sctx = nullptr;
+    screen_window_t  swin = nullptr;
+    screen_buffer_t  sbufs[2] = {nullptr, nullptr};
+    screen_event_t   sev  = nullptr;
+    int bufIdx = 0;
+
+    Terrain ter;
+    Car     car;
+    V2      cam;   // world position of top-left of screen
+
+    std::vector<Pickup>   pickups;
+    std::vector<Particle> particles;
+
+    int   coins    = 0;
+    float dist     = 0;
+    float gameTime = 0;
+    float lastPickupX = 0;
+    float shakeTimer  = 0;
+    float shakeAmt    = 0;
+
+    bool running = true;
+    bool  kGas              = false;
+    bool  kBrake            = false;
+    float gasReleaseTimer   = 0.0f;
+    float brakeReleaseTimer = 0.0f;
+    bool  pendingRestart    = false;
+    float bestDist          = 0.0f;
+    int   bestCoins         = 0;
+    int   lastTierIdx        = 0;    // track tier changes for milestone flash
+    float milestoneTimer     = 0.0f; // how long to show milestone text
+    char  milestoneBuf[32]   = "";
+
+    // ── Init ──────────────────────────────────────────────────────────────────
+    bool init() {
+        if (screen_create_context(&sctx, SCREEN_APPLICATION_CONTEXT) != 0) {
+            perror("screen_create_context"); return false;
+        }
+        if (screen_create_window(&swin, sctx) != 0) {
+            perror("screen_create_window"); return false;
+        }
+
+        int fmt   = SCREEN_FORMAT_RGBX8888;
+        int usage = SCREEN_USAGE_WRITE | SCREEN_USAGE_NATIVE;
+        int size[2] = {SCR_W, SCR_H};
+        int pos[2]  = {0, 0};
+        int zorder  = 1;
+
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_FORMAT,      &fmt);
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_USAGE,       &usage);
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_SIZE,        size);
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_BUFFER_SIZE, size);
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_POSITION,    pos);
+        screen_set_window_property_iv(swin, SCREEN_PROPERTY_ZORDER,      &zorder);
+
+        if (screen_create_window_buffers(swin, 2) != 0) {
+            perror("screen_create_window_buffers"); return false;
+        }
+
+        screen_buffer_t tmp[2];
+        if (screen_get_window_property_pv(swin, SCREEN_PROPERTY_RENDER_BUFFERS,
+                                          (void**)tmp) != 0) {
+            perror("SCREEN_PROPERTY_RENDER_BUFFERS"); return false;
+        }
+        sbufs[0] = tmp[0]; sbufs[1] = tmp[1];
+
+        if (screen_create_event(&sev) != 0) {
+            perror("screen_create_event"); return false;
+        }
+
+        fprintf(stderr, "QNX Screen init OK — %dx%d double-buffered\n", SCR_W, SCR_H);
+        reset();
+        return true;
+    }
+
+    // ── Buffer access ─────────────────────────────────────────────────────────
+    bool lockBuffer() {
+        void* ptr    = nullptr;
+        int   stride = 0;
+        if (screen_get_buffer_property_pv(sbufs[bufIdx],
+                SCREEN_PROPERTY_POINTER, &ptr) != 0) { perror("ptr"); return false; }
+        if (screen_get_buffer_property_iv(sbufs[bufIdx],
+                SCREEN_PROPERTY_STRIDE, &stride) != 0) { perror("stride"); return false; }
+        if (!ptr) { fprintf(stderr, "null framebuffer pointer\n"); return false; }
+        FB  = (uint32_t*)ptr;
+        FBS = stride / 4;   // stride in pixels (stride is in bytes for RGBX8888 = 4 bytes/px)
+        return true;
+    }
+
+    void flipBuffer() {
+        int rect[4] = {0, 0, SCR_W, SCR_H};
+        screen_post_window(swin, sbufs[bufIdx], 1, rect, 0);
+        bufIdx ^= 1;
+    }
+
+    // ── Reset / new game ──────────────────────────────────────────────────────
+    void reset() {
+        struct timeval tv; gettimeofday(&tv, nullptr);
+        int seed = (int)(tv.tv_usec ^ (tv.tv_sec * 1000));
+
+        ter.init(seed);
+
+        // Spawn in middle of flat start section
+        float startX = CHUNK_W * 4.0f;
+        float gy     = ter.yAt(startX);
+
+        // Direct ground placement — no math estimation:
+        // Wheel sits at groundY, wheel centre = groundY - WHEEL_RADIUS
+        // Attach point = wheel centre - SUSP_REST (suspension at rest)
+        // Chassis centre = attach point - WY_OFF (attach is below chassis)
+        float wheelCentreY = gy - WHEEL_RADIUS;
+        float attachY      = wheelCentreY - SUSP_REST;
+        float carY         = attachY - Car::WY_OFF;
+
+        car.init({startX, carY});
+
+        // Pre-settle with death prevention — run 2 full simulated seconds
+        for (int i = 0; i < 120; i++) {
+            car.dead      = false;
+            car.flipTimer = 0;
+            car.spawnGrace = 99.0f;
+            std::vector<Particle> dummy;
+            car.update(0.016f, ter, false, false, dummy);
+        }
+
+        // Hard reset after settle — zero all motion, lock to ground
+        float settledGY    = ter.yAt(car.pos.x);
+        float settledWheelY = settledGY - WHEEL_RADIUS;
+        float settledAttY   = settledWheelY - SUSP_REST;
+        car.pos.y   = settledAttY - Car::WY_OFF;
+        car.vel     = {0.0f, 0.0f};
+        car.angVel  = 0.0f;
+        car.angle   = 0.0f;
+        car.dead    = false;
+        car.flipTimer  = 0.0f;
+        car.spawnGrace = 3.0f;  // 3 seconds immunity
+
+        fprintf(stderr, "spawn: groundY=%.1f carY=%.1f diff=%.1f\n",
+                settledGY, car.pos.y, settledGY - car.pos.y);
+
+        // Camera: centre car on screen (30% from left, 45% from top)
+        cam.x = car.pos.x - SCR_W  * 0.30f;
+        cam.y = car.pos.y - SCR_H  * 0.45f;
+
+        pickups.clear();
+        particles.clear();
+        coins = 0; dist = 0; gameTime = 0;
+        shakeTimer = shakeAmt = 0;
+        kGas = kBrake = false;
+        gasReleaseTimer = brakeReleaseTimer = 0.0f;
+        pendingRestart = false;
+        lastTierIdx = 0; milestoneTimer = 0.0f; milestoneBuf[0] = 0;
+
+        // Spawn initial pickups
+        lastPickupX = CHUNK_W * START_FLAT;
+        spawnPickups(lastPickupX, lastPickupX + CHUNK_W * AHEAD_CHUNKS);
+        lastPickupX += CHUNK_W * AHEAD_CHUNKS;
+
+        fprintf(stderr, "reset: startY=%.1f terrainY=%.1f camY=%.1f\n",
+                carY, gy, cam.y);
+    }
+
+    void spawnPickups(float x0, float x1) {
+        for (float x = x0 + 80; x < x1; x += 160 + rand()%80) {
+            float y = ter.yAt(x) - 50.0f - rand()%60;
+            pickups.push_back({{x, y}, PType::COIN, false, (float)(rand()%628)/100.0f});
+        }
+        for (float x = x0 + 400; x < x1; x += 750 + rand()%300) {
+            float y = ter.yAt(x) - 60.0f;
+            pickups.push_back({{x, y}, PType::FUEL, false, 0});
+        }
+    }
+
+    void burst(V2 p, Col col, int n = 10) {
+        for (int i = 0; i < n; i++) {
+            float a = ((float)rand() / RAND_MAX) * 2 * PI_F;
+            float s = 80.0f + ((float)rand() / RAND_MAX) * 160.0f;
+            Particle pt;
+            pt.pos = p;
+            pt.vel = {cosf(a)*s, sinf(a)*s - 100.0f};
+            pt.life = pt.maxLife = 0.3f + ((float)rand() / RAND_MAX) * 0.35f;
+            pt.col = col; pt.alive = true;
+            particles.push_back(pt);
+        }
+    }
+
+    // ── Input ─────────────────────────────────────────────────────────────────
+    void handleEvents() {
+        while (true) {
+            // Non-blocking poll
+            if (screen_get_event(sctx, sev, 0) != 0) break;
+
+            int type = SCREEN_EVENT_NONE;
+            screen_get_event_property_iv(sev, SCREEN_PROPERTY_TYPE, &type);
+            if (type == SCREEN_EVENT_NONE) break;
+
+            if (type == SCREEN_EVENT_CLOSE) {
+                running = false; return;
+            }
+
+            if (type == SCREEN_EVENT_KEYBOARD) {
+                // QNX Screen keyboard: KEY_PAGE = flags word, KEY_CAP = key code
+                // From debug: flags=0x1F627490 for ALL events (press+release same value)
+                // KEY_DOWN bit (0x1) is NOT set in this QNX build.
+                // Instead use KEY_REPEAT absence + track state via KEY_CAP transitions.
+                // The reliable approach: use screen_get_event_property to get
+                // SCREEN_PROPERTY_KEY_FLAGS which has the actual press/release bit.
+                int flags = 0, cap = 0;
+                screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_PAGE,  &flags);
+                screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_CAP,   &cap);
+
+                // KEY_DOWN = 0x1 per <sys/keycodes.h> but flags word from KEY_PAGE
+                // encodes differently on this QNX build. Check both possible bits.
+                // From log: flags is always 0x1F627490 — the press/release is in
+                // the upper nibble of the scan code word, not KEY_PAGE.
+                // Use SCREEN_PROPERTY_KEY_MODIFIERS as the press indicator instead.
+                // SIMPLEST RELIABLE FIX: treat every keyboard event as key-down.
+                // QNX sends repeat events ~every 30ms while key is held.
+                // When key is released, repeats stop → auto-release timer fires after 120ms.
+
+                bool isRight = (cap == 0xF053 || cap == (int)'d' || cap == (int)'D');
+                bool isLeft  = (cap == 0xF051 || cap == (int)'a' || cap == (int)'A');
+                bool isEsc   = (cap == 0xF01B || cap == KEYCODE_ESCAPE || cap == 27);
+                bool isR     = (cap == (int)'r' || cap == (int)'R');
+
+                // Every keyboard event = key is being pressed (held sends repeats)
+                // We use a release timer: if no event for 120ms, release the key
+                if (isRight) { kGas   = true; gasReleaseTimer   = 0.12f; }
+                if (isLeft)  { kBrake = true; brakeReleaseTimer = 0.12f; }
+                if (isEsc)   { running = false; }
+                if (isR)     { pendingRestart = true; }  // handled in update()
+            }
+        }
+    }
+
+    // ── Update ────────────────────────────────────────────────────────────────
+    void update(float dt) {
+        // Handle restart — minimum 0.5s between resets prevents infinite loop
+        if (pendingRestart) {
+            pendingRestart = false;
+            if (gameTime > 0.5f || car.dead) {
+                bestDist  = std::max(bestDist,  dist);
+                bestCoins = std::max(bestCoins, coins);
+                reset();
+                return;
+            }
+        }
+
+        // Keep camera and particles updating even after death
+        for (auto& p : particles) p.update(dt);
+        particles.erase(std::remove_if(particles.begin(), particles.end(),
+            [](const Particle& p) { return !p.alive; }), particles.end());
+        // Smooth camera even when dead
+        {
+            float tgtX = car.pos.x - SCR_W * 0.30f;
+            float tgtY = car.pos.y - SCR_H * 0.45f;
+            cam.x = lerpf(cam.x, tgtX, clampf(6.0f * dt, 0, 1));
+            cam.y = lerpf(cam.y, tgtY, clampf(4.0f * dt, 0, 1));
+        }
+        if (car.dead) return;
+
+        gameTime += dt;
+
+        ter.ensure(car.pos.x);
+
+        // Auto-release keys if no repeat event received within timer
+        if (gasReleaseTimer > 0) {
+            gasReleaseTimer -= dt;
+            if (gasReleaseTimer <= 0) { gasReleaseTimer = 0; kGas = false; }
+        }
+        if (brakeReleaseTimer > 0) {
+            brakeReleaseTimer -= dt;
+            if (brakeReleaseTimer <= 0) { brakeReleaseTimer = 0; kBrake = false; }
+        }
+
+        // Spawn more pickups ahead
+        float ahead = car.pos.x + CHUNK_W * (AHEAD_CHUNKS / 2);
+        if (ahead > lastPickupX) {
+            spawnPickups(lastPickupX, lastPickupX + CHUNK_W * 4);
+            lastPickupX += CHUNK_W * 4;
+        }
+
+        // Cull old pickups
+        pickups.erase(std::remove_if(pickups.begin(), pickups.end(),
+            [&](const Pickup& p) {
+                return p.collected || p.pos.x < car.pos.x - CHUNK_W * BEHIND_CHUNKS;
+            }), pickups.end());
+
+        // Update car physics
+        car.update(dt, ter, kGas, kBrake, particles);
+
+        // Pickup collection
+        for (auto& p : pickups) {
+            if (p.collected) continue;
+            p.bobPhase += dt * 3.5f;
+            float dx = car.pos.x - p.pos.x;
+            float dy = car.pos.y - p.pos.y;
+            if (dx*dx + dy*dy < 40*40) {
+                p.collected = true;
+                if (p.type == PType::COIN) {
+                    coins++;
+                    burst(p.pos, CCOIN, 12);
+                } else {
+                    car.fuel = clampf(car.fuel + 40.0f, 0, FUEL_MAX);
+                    burst(p.pos, CFUEL, 16);
+                    shakeTimer = 0.2f; shakeAmt = 5.0f;
+                }
+            }
+        }
+
+        // Fuel out → die (but not during spawn grace period)
+        if (car.fuel <= 0 && !car.dead && car.spawnGrace <= 0) car.dead = true;
+
+        // ── Detect difficulty tier change → show milestone flash ───────────────
+        int newTier = ter.currentTierIdx;
+        if (newTier > lastTierIdx) {
+            lastTierIdx = newTier;
+            static const char* MSGS[5] = {
+                "", "EASY", "MEDIUM - Hills Ahead!",
+                "HARD - Steep Climbs!", "EXTREME - Hold On!"
+            };
+            snprintf(milestoneBuf, sizeof(milestoneBuf), "%s", MSGS[newTier]);
+            milestoneTimer = 3.0f;
+        }
+        if (milestoneTimer > 0) milestoneTimer -= dt;
+
+        // Distance
+        dist = clampf((car.maxX - CHUNK_W * 2.5f) / 80.0f, 0, 99999);
+
+        if (shakeTimer > 0) shakeTimer -= dt;
+    }
+
+    // ── World → screen ────────────────────────────────────────────────────────
+    V2 w2s(V2 w) const {
+        float sx = 0, sy = 0;
+        if (shakeTimer > 0) {
+            sx = ((float)rand()/RAND_MAX - 0.5f) * shakeAmt * 2;
+            sy = ((float)rand()/RAND_MAX - 0.5f) * shakeAmt * 2;
+        }
+        return {w.x - cam.x + sx, w.y - cam.y + sy};
+    }
+    int sx(float wx) const { return (int)(wx - cam.x); }
+    int sy(float wy) const { return (int)(wy - cam.y); }
+
+    // ── Rendering ─────────────────────────────────────────────────────────────
+
+    void drawSky() {
+        // ── Night sky gradient ────────────────────────────────────────────────
+        for (int y = 0; y < SCR_H; y++) {
+            float t = (float)y / SCR_H;
+            uint32_t c = C(lerp8(SKY_T.r, SKY_B.r, t),
+                           lerp8(SKY_T.g, SKY_B.g, t),
+                           lerp8(SKY_T.b, SKY_B.b, t));
+            uint32_t* row = FB + y * FBS;
+            for (int x = 0; x < SCR_W; x++) row[x] = c;
+        }
+
+        // ── Stars (seeded so they don't flicker every frame) ─────────────────
+        {
+            unsigned int srng = 0xDEADBEEF;
+            for (int i = 0; i < 220; i++) {
+                srng = srng * 1664525u + 1013904223u;
+                int sx2 = (srng >> 16) % SCR_W;
+                srng = srng * 1664525u + 1013904223u;
+                int sy2 = (srng >> 16) % (SCR_H * 6 / 10);
+                // Vary brightness
+                srng = srng * 1664525u + 1013904223u;
+                uint8_t bright = 160 + (srng >> 24) % 95;
+                spx(sx2, sy2, C(bright, bright, bright));
+                // A few bigger stars
+                if (i % 20 == 0) {
+                    spx(sx2+1, sy2,   C(bright, bright, bright));
+                    spx(sx2,   sy2+1, C(bright, bright, bright));
+                }
+            }
+        }
+
+        // ── Moon ─────────────────────────────────────────────────────────────
+        {
+            int mx = 980, my = 90, mr = 38;
+            // Glow halo
+            for (int dy = -mr-8; dy <= mr+8; dy++)
+                for (int dx = -mr-8; dx <= mr+8; dx++) {
+                    int d2 = dx*dx + dy*dy;
+                    if (d2 > mr*mr && d2 < (mr+8)*(mr+8))
+                        spxa(mx+dx, my+dy, 220, 220, 160, 40);
+                }
+            // Moon body
+            for (int dy = -mr; dy <= mr; dy++)
+                for (int dx = -mr; dx <= mr; dx++)
+                    if (dx*dx + dy*dy <= mr*mr)
+                        spx(mx+dx, my+dy, C(235, 232, 195));
+            // Craters
+            for (int dy=-6;dy<=6;dy++) for(int dx=-6;dx<=6;dx++)
+                if(dx*dx+dy*dy<=28) spxa(mx+dx-10,my+dy+8, 180,178,148,120);
+            for (int dy=-4;dy<=4;dy++) for(int dx=-4;dx<=4;dx++)
+                if(dx*dx+dy*dy<=14) spxa(mx+dx+14,my+dy-8, 180,178,148,120);
+        }
+
+        // ── Parallax dark hill silhouettes ────────────────────────────────────
+        for (int layer = 0; layer < 2; layer++) {
+            float parallax = 0.10f + layer * 0.06f;
+            float offX = cam.x * parallax;
+            float amp  = 55.0f - layer * 18.0f;
+            float freq = 0.0020f + layer * 0.0009f;
+            int   base = (int)(SCR_H * 0.58f);
+            // Dark silhouette hills against night sky
+            uint8_t br = (uint8_t)(12 + layer * 6);
+            uint32_t hcol = C(br, (uint8_t)(br*2), br);
+            for (int x = 0; x < SCR_W; x += 2) {
+                int hy = base - (int)(amp * sinf((x + offX) * freq + layer * 1.3f));
+                hy = std::max(hy, SCR_H / 3);
+                for (int y2 = hy; y2 < base + (int)amp + 4 && y2 < SCR_H; y2++)
+                    spx(x, y2, hcol);
+            }
+        }
+
+        // ── Tree silhouettes (parallax with camera) ───────────────────────────
+        {
+            int treeSeed = 0xCAFEBABE;
+            for (int i = 0; i < 18; i++) {
+                treeSeed = treeSeed * 1664525 + 1013904223;
+                float wx = (float)((unsigned)treeSeed % 8000);  // world X
+                int sx2 = (int)(wx - cam.x * 0.25f) % SCR_W;
+                if (sx2 < 0) sx2 += SCR_W;
+                treeSeed = treeSeed * 1664525 + 1013904223;
+                int th = 35 + (treeSeed >> 20) % 25;  // tree height
+                int ty = SCR_H * 58 / 100;             // base Y
+
+                // Trunk
+                for (int y2 = ty; y2 < ty + th; y2++)
+                    for (int dx = -3; dx <= 3; dx++)
+                        spx(sx2+dx, y2, C(15, 25, 15));
+                // Foliage — two overlapping circles
+                int fr = 14 + th/4;
+                for (int dy=-fr;dy<=fr;dy++)
+                    for (int dx=-fr;dx<=fr;dx++)
+                        if(dx*dx+dy*dy<=fr*fr)
+                            spx(sx2+dx, ty-fr/2+dy, C(10, 30, 10));
+                fr = fr * 3/4;
+                for (int dy=-fr;dy<=fr;dy++)
+                    for (int dx=-fr;dx<=fr;dx++)
+                        if(dx*dx+dy*dy<=fr*fr)
+                            spx(sx2+dx, ty-fr+dy, C(12, 38, 12));
+            }
+        }
+    }
+
+    void drawTerrain() {
+        // Collect visible terrain points in screen space
+        struct SP { int x, y; };
+        std::vector<SP> spts;
+        for (const auto& tp : ter.pts) {
+            int scx = sx(tp.x), scy = sy(tp.y);
+            if (scx >= -SEG_W && scx <= SCR_W + SEG_W)
+                spts.push_back({scx, scy});
+        }
+        if (spts.size() < 2) return;
+
+        uint32_t dc = C(DIRT), gc = C(GRASS);
+        uint32_t outline = C(30, 105, 25);
+
+        for (int i = 0; i + 1 < (int)spts.size(); i++) {
+            int x0 = spts[i].x,   y0 = spts[i].y;
+            int x1 = spts[i+1].x, y1 = spts[i+1].y;
+            if (x0 == x1) continue;
+            int step = (x1 > x0) ? 1 : -1;
+
+            for (int x = x0; x != x1; x += step) {
+                if (x < 0 || x >= SCR_W) continue;
+                float t = (float)(x - x0) / (x1 - x0);
+                int   y = (int)lerpf((float)y0, (float)y1, t);
+                // Grass top band
+                for (int g = -7; g <= 0; g++) {
+                    float f = (g + 7) / 7.0f;
+                    uint32_t gc2 = C(lerp8(GRASS.r, HILL1.r, f),
+                                     lerp8(GRASS.g, HILL1.g, f),
+                                     lerp8(GRASS.b, HILL1.b, f));
+                    spx(x, y + g, gc2);
+                }
+                (void)gc;
+                // Dirt fill below
+                for (int fy = y; fy < SCR_H; fy++)
+                    spx(x, fy, dc);
+            }
+        }
+        // Surface outline
+        for (int i = 0; i + 1 < (int)spts.size(); i++)
+            drawLineThick(spts[i].x, spts[i].y, spts[i+1].x, spts[i+1].y, outline);
+    }
+    static const int SEG_W = 80;
+
+    void drawWheel(V2 wpos, float spinAngle) {
+        int cx = (int)wpos.x, cy = (int)wpos.y;
+        int r  = (int)WHEEL_RADIUS;
+        // Shadow
+        spxa(cx+3, cy+3, 0, 0, 0, 60);
+        for (int dy = -r+1; dy <= r-1; dy++) {
+            int dx = (int)sqrtf((float)((r-1)*(r-1) - dy*dy));
+            for (int x = cx-dx+3; x <= cx+dx+3; x++) spxa(x, cy+dy+3, 0, 0, 0, 45);
+        }
+        // Tyre
+        fillCircle(cx, cy, r, C(CWHEEL));
+        // Tyre highlight ring
+        uint32_t rim = C(65, 65, 65);
+        for (int dy = -r; dy <= r; dy++)
+            for (int dx = -r; dx <= r; dx++) {
+                int d = dx*dx + dy*dy;
+                if (d >= (r-3)*(r-3) && d <= (r-1)*(r-1))
+                    spx(cx+dx, cy+dy, rim);
+            }
+        // Hub
+        fillCircle(cx, cy, r/2 - 1, C(185, 185, 185));
+        // Spokes
+        for (int s = 0; s < 4; s++) {
+            float a = spinAngle + s * PI_F * 0.5f;
+            drawLine(cx, cy,
+                     cx + (int)(cosf(a) * (r - 4)),
+                     cy + (int)(sinf(a) * (r - 4)),
+                     C(CSPOKE));
+        }
+        // Centre bolt
+        fillCircle(cx, cy, 4, C(210, 210, 210));
+    }
+
+    void drawCar() {
+        V2 sc = w2s(car.pos);
+        float a = car.angle;
+
+        // Helper: local → screen
+        auto ls = [&](float lx, float ly) -> V2 {
+            return sc + vrot({lx, ly}, a);
+        };
+
+        // Wheel attachment points — bottom edge of chassis body
+        // Use BODY_H (not WY_OFF) so strut starts right at chassis underside
+        V2 rAttach = ls(Car::WX_REAR,  BODY_H);
+        V2 fAttach = ls(Car::WX_FRONT, BODY_H);
+
+        // Compute wheel centre visually from attachment + compressed suspension
+        // This keeps wheel glued to chassis regardless of contactPos value
+        float rSuspLen = SUSP_REST - car.rearW.suspComp;
+        float fSuspLen = SUSP_REST - car.frontW.suspComp;
+        // Clamp visual length so wheels never appear detached
+        rSuspLen = clampf(rSuspLen, SUSP_MIN, SUSP_MAX - WHEEL_RADIUS);
+        fSuspLen = clampf(fSuspLen, SUSP_MIN, SUSP_MAX - WHEEL_RADIUS);
+
+        // Wheels hang straight down from attachment (screen space)
+        V2 rWheel = {rAttach.x, rAttach.y + rSuspLen};
+        V2 fWheel = {fAttach.x, fAttach.y + fSuspLen};
+
+        // Suspension struts
+        uint32_t suspCol = C(CSUSP);
+        drawLineThick((int)rAttach.x, (int)rAttach.y, (int)rWheel.x, (int)rWheel.y, suspCol);
+        drawLineThick((int)fAttach.x, (int)fAttach.y, (int)fWheel.x, (int)fWheel.y, suspCol);
+
+        // Wheels (behind chassis)
+        drawWheel(rWheel, car.rearW.spinAngle);
+        drawWheel(fWheel, car.frontW.spinAngle);
+
+        // Chassis shadow
+        for (int d = 1; d <= 4; d++)
+            spxa((int)sc.x + d, (int)sc.y + d, 0, 0, 0, 18);
+
+        // Chassis body (rotated rectangle) — scanline fill
+        {
+            float hw = BODY_W, hh = BODY_H;
+            float cx2 = sc.x, cy2 = sc.y;
+            float lx[4] = {-hw, hw, hw,-hw};
+            float ly[4] = {-hh,-hh, hh, hh};
+            float px2[4], py2[4];
+            for (int i = 0; i < 4; i++) {
+                V2 r = vrot({lx[i], ly[i]}, a);
+                px2[i] = cx2 + r.x; py2[i] = cy2 + r.y;
+            }
+            float minY = *std::min_element(py2, py2+4);
+            float maxY = *std::max_element(py2, py2+4);
+            uint32_t bc = C(CBODY);
+            for (int y2 = (int)minY; y2 <= (int)maxY; y2++) {
+                float xl = 1e9f, xr = -1e9f;
+                for (int e = 0; e < 4; e++) {
+                    int ne = (e+1)%4;
+                    float ey0=py2[e], ey1=py2[ne];
+                    if ((ey0<=y2&&ey1>y2)||(ey1<=y2&&ey0>y2)) {
+                        float t = (y2-ey0)/(ey1-ey0);
+                        float ix = px2[e] + t*(px2[ne]-px2[e]);
+                        xl = std::min(xl,ix); xr = std::max(xr,ix);
+                    }
+                }
+                if (xr >= xl) {
+                    for (int x2=(int)xl;x2<=(int)xr;x2++) spx(x2,y2,bc);
+                }
+            }
+            // Chassis outline
+            uint32_t oc = C(155, 45, 22);
+            for (int e = 0; e < 4; e++) {
+                int ne = (e+1)%4;
+                drawLine((int)px2[e],(int)py2[e],(int)px2[ne],(int)py2[ne],oc);
+            }
+        }
+
+        // Cabin (upper rectangle, narrower)
+        {
+            float cw = BODY_W * 0.60f, ch = BODY_H * 0.75f;
+            V2 off = vrot({6.0f, -(BODY_H + ch * 0.5f)}, a);
+            float cx2 = sc.x + off.x, cy2 = sc.y + off.y;
+            float lx[4] = {-cw, cw, cw,-cw};
+            float ly[4] = {-ch,-ch, ch, ch};
+            float px2[4], py2[4];
+            for (int i = 0; i < 4; i++) {
+                V2 r = vrot({lx[i], ly[i]}, a);
+                px2[i] = cx2 + r.x; py2[i] = cy2 + r.y;
+            }
+            float minY = *std::min_element(py2, py2+4);
+            float maxY = *std::max_element(py2, py2+4);
+            uint32_t cc = C(CCAB);
+            for (int y2 = (int)minY; y2 <= (int)maxY; y2++) {
+                float xl = 1e9f, xr = -1e9f;
+                for (int e = 0; e < 4; e++) {
+                    int ne = (e+1)%4;
+                    float ey0=py2[e],ey1=py2[ne];
+                    if ((ey0<=y2&&ey1>y2)||(ey1<=y2&&ey0>y2)) {
+                        float t=(y2-ey0)/(ey1-ey0);
+                        float ix=px2[e]+t*(px2[ne]-px2[e]);
+                        xl=std::min(xl,ix); xr=std::max(xr,ix);
+                    }
+                }
+                if (xr >= xl)
+                    for (int x2=(int)xl;x2<=(int)xr;x2++) spx(x2,y2,cc);
+            }
+            // Glass highlight
+            {
+                V2 g0 = ls(4,  -(BODY_H + 2));
+                V2 g1 = ls(cw*0.7f, -(BODY_H + 2));
+                V2 g2 = ls(4,  -(BODY_H + ch*1.6f));
+                V2 g3 = ls(cw*0.7f, -(BODY_H + ch*1.6f));
+                uint32_t gc2 = C(CGLASS);
+                drawLine((int)g0.x,(int)g0.y,(int)g1.x,(int)g1.y,gc2);
+                drawLine((int)g0.x,(int)g0.y,(int)g2.x,(int)g2.y,gc2);
+                drawLine((int)g1.x,(int)g1.y,(int)g3.x,(int)g3.y,gc2);
+                drawLine((int)g2.x,(int)g2.y,(int)g3.x,(int)g3.y,gc2);
+            }
+        }
+
+        // ── Night headlight beam ─────────────────────────────────────────────
+        {
+            V2 hl   = ls(BODY_W - 2, -BODY_H * 0.3f);
+            float ba = a;  // beam angle follows chassis
+
+            // Wide light cone — 60 rays fanning forward
+            for (int ray = -14; ray <= 14; ray++) {
+                float rayAngle = ba + ray * 0.045f;
+                for (int dist = 6; dist < 110; dist += 2) {
+                    float bx = hl.x + cosf(rayAngle) * dist;
+                    float by = hl.y + sinf(rayAngle) * dist;
+                    // Fade with distance
+                    float fade = 1.0f - (float)dist / 110.0f;
+                    float edgeFade = 1.0f - fabsf((float)ray) / 14.0f;
+                    uint8_t alpha = (uint8_t)(120 * fade * edgeFade);
+                    spxa((int)bx, (int)by, 255, 248, 200, alpha);
+                }
+            }
+            // Bright headlight bulb
+            fillCircle((int)hl.x, (int)hl.y, 7, C(255, 255, 220));
+            fillCircle((int)hl.x, (int)hl.y, 4, C(255, 255, 255));
+
+            // Second headlight (slightly below)
+            V2 hl2 = ls(BODY_W - 2, BODY_H * 0.1f);
+            for (int ray = -10; ray <= 10; ray++) {
+                float rayAngle = ba + ray * 0.04f;
+                for (int dist = 6; dist < 80; dist += 2) {
+                    float bx = hl2.x + cosf(rayAngle) * dist;
+                    float by = hl2.y + sinf(rayAngle) * dist;
+                    float fade = 1.0f - (float)dist / 80.0f;
+                    uint8_t alpha = (uint8_t)(80 * fade);
+                    spxa((int)bx, (int)by, 255, 245, 180, alpha);
+                }
+            }
+            fillCircle((int)hl2.x, (int)hl2.y, 5, C(255, 250, 200));
+        }
+
+        // Exhaust pipe + smoke puff
+        {
+            V2 ex = ls(-BODY_W - 2, BODY_H * 0.5f);
+            fillRect((int)ex.x-4, (int)ex.y-3, 10, 7, C(65, 65, 65));
+        }
+
+        // ── Cat driver in the cabin ───────────────────────────────────────────
+        {
+            // Head centre — sits just above cabin top
+            V2 catC = ls(8.0f, -(BODY_H * 2.3f));
+            int hx = (int)catC.x, hy = (int)catC.y;
+
+            // Cat head (circle)
+            fillCircle(hx, hy, 13, C(255, 165,  60));   // orange tabby
+            fillCircle(hx, hy, 11, C(255, 175,  70));   // lighter inner
+
+            // Face stripes
+            drawLine(hx-4, hy-3, hx-1, hy+4, C(200, 120, 30));
+            drawLine(hx+4, hy-3, hx+1, hy+4, C(200, 120, 30));
+
+            // Eyes — wide open (night driving!)
+            // Left eye
+            fillCircle(hx-5, hy-2, 4, C(255, 255, 255));
+            fillCircle(hx-5, hy-2, 2, C(60,  180,  60));  // green iris
+            fillCircle(hx-5, hy-2, 1, C(10,   10,  10));  // pupil
+            // Right eye
+            fillCircle(hx+5, hy-2, 4, C(255, 255, 255));
+            fillCircle(hx+5, hy-2, 2, C(60,  180,  60));
+            fillCircle(hx+5, hy-2, 1, C(10,   10,  10));
+
+            // Nose — tiny pink triangle
+            spx(hx,   hy+3, C(255, 140, 160));
+            spx(hx-1, hy+3, C(255, 140, 160));
+            spx(hx+1, hy+3, C(255, 140, 160));
+
+            // Whiskers
+            uint32_t wc = C(255, 240, 200);
+            drawLine(hx-13, hy+2, hx-6, hy+3, wc);
+            drawLine(hx-13, hy+4, hx-6, hy+4, wc);
+            drawLine(hx+6,  hy+3, hx+13, hy+2, wc);
+            drawLine(hx+6,  hy+4, hx+13, hy+4, wc);
+
+            // Ears — pointy triangles on top of head
+            // Left ear
+            for (int ey = 0; ey < 9; ey++) {
+                int ew = 8 - ey;
+                for (int ex2 = -ew; ex2 <= ew; ex2++)
+                    spx(hx - 8 + ex2, hy - 12 - ey, C(255, 130, 50));
+                // Inner ear pink
+                if (ew > 2)
+                    for (int ex2 = -(ew-2); ex2 <= (ew-2); ex2++)
+                        spx(hx - 8 + ex2, hy - 12 - ey, C(255, 160, 160));
+            }
+            // Right ear
+            for (int ey = 0; ey < 9; ey++) {
+                int ew = 8 - ey;
+                for (int ex2 = -ew; ex2 <= ew; ex2++)
+                    spx(hx + 8 + ex2, hy - 12 - ey, C(255, 130, 50));
+                if (ew > 2)
+                    for (int ex2 = -(ew-2); ex2 <= (ew-2); ex2++)
+                        spx(hx + 8 + ex2, hy - 12 - ey, C(255, 160, 160));
+            }
+
+            // Tiny paws gripping the steering wheel (two small ovals)
+            V2 lwPos = ls(-4.0f, -(BODY_H * 0.9f));
+            V2 rwPos = ls(14.0f, -(BODY_H * 0.9f));
+            fillCircle((int)lwPos.x, (int)lwPos.y, 5, C(255, 165, 60));
+            fillCircle((int)rwPos.x, (int)rwPos.y, 5, C(255, 165, 60));
+            // Steering wheel (simple circle)
+            V2 sw = ls(6.0f, -(BODY_H * 0.9f));
+            for (int dy=-7;dy<=7;dy++) for(int dx=-7;dx<=7;dx++) {
+                int d2=dx*dx+dy*dy;
+                if(d2>=(7-2)*(7-2) && d2<=7*7)
+                    spx((int)sw.x+dx,(int)sw.y+dy, C(80,80,80));
+            }
+        }
+    }
+
+    void drawPickups() {
+        for (const auto& p : pickups) {
+            if (p.collected) continue;
+            int scx = sx(p.pos.x), scy = sy(p.pos.y);
+            if (scx < -40 || scx > SCR_W + 40) continue;
+            int bobbedY = scy + (int)(sinf(p.bobPhase) * 5.0f);
+
+            if (p.type == PType::COIN) {
+                // Shadow
+                spxa(scx+2, bobbedY+2, 0, 0, 0, 50);
+                for (int dy=-12;dy<=12;dy++) {
+                    int dx=(int)sqrtf((float)(144-dy*dy));
+                    for(int x=scx-dx+2;x<=scx+dx+2;x++) spxa(x,bobbedY+dy+2,0,0,0,40);
+                }
+                fillCircle(scx, bobbedY, 13, C(CCOIN));
+                fillCircle(scx, bobbedY, 9,  C(195, 155, 20));
+                // Shine
+                for (int d = 0; d < 3; d++)
+                    spx(scx - 4 + d, bobbedY - 5 + d, C(255, 245, 160));
+                // "$" lines
+                drawLine(scx, bobbedY-6, scx, bobbedY+6, C(255, 235, 80));
+            } else {
+                // Fuel canister
+                fillRect(scx-12, bobbedY-18, 24, 36, C(CFUEL));
+                drawRect(scx-12, bobbedY-18, 24, 36, C(38, 148, 72));
+                fillRect(scx+10, bobbedY-23, 5, 8, C(55, 55, 55));
+                drawLine(scx-9, bobbedY-5, scx+9, bobbedY-5, C(255,255,255));
+                drawLine(scx-9, bobbedY+3, scx+9, bobbedY+3, C(255,255,255));
+            }
+        }
+    }
+
+    void drawParticles() {
+        for (const auto& p : particles) {
+            if (!p.alive) continue;
+            V2 sp = w2s(p.pos);
+            if (sp.x < -10 || sp.x > SCR_W+10) continue;
+            float fade = p.life / p.maxLife;
+            uint8_t a = (uint8_t)(180 * fade);
+            spxa((int)sp.x-2, (int)sp.y-2, p.col.r, p.col.g, p.col.b, a);
+            spxa((int)sp.x-1, (int)sp.y-1, p.col.r, p.col.g, p.col.b, a);
+            spxa((int)sp.x,   (int)sp.y,   p.col.r, p.col.g, p.col.b, a);
+            spxa((int)sp.x+1, (int)sp.y,   p.col.r, p.col.g, p.col.b, a);
+        }
+    }
+
+    void drawHUD() {
+        char buf[64];
+
+        // ── Fuel bar ──────────────────────────────────────────────────────────
+        float fp = car.fuel / FUEL_MAX;
+        int bx = 18, by = 18, bw = 200, bh = 24;
+        // Background
+        for (int y = by; y < by+bh; y++)
+            for (int x = bx; x < bx+bw+2; x++)
+                spxa(x, y, 0, 0, 0, 140);
+        // Fill
+        Col fc = fp > 0.30f ? CFUEL : (fp > 0.12f ? Col{220,175,45,255} : Col{215,50,45,255});
+        fillRect(bx, by, (int)(bw * fp), bh, C(fc));
+        drawRect(bx, by, bw, bh, C(190,190,190));
+        drawStr(bx + 4, by + 3, "FUEL", C(CTXT), 2);
+        // Low fuel warning (blink)
+        if (fp < 0.20f && ((int)(gameTime * 3)) % 2 == 0)
+            drawStr(bx + bw + 8, by + 3, "LOW!", C(215,50,45), 2);
+
+        // ── Distance ──────────────────────────────────────────────────────────
+        snprintf(buf, sizeof(buf), "%.0fm", dist);
+        int dw = strWidth(buf, 3);
+        drawStr(SCR_W/2 - dw/2, 14, buf, C(CTXT), 3);
+
+        // ── Coins ─────────────────────────────────────────────────────────────
+        fillCircle(SCR_W - 115, 30, 11, C(CCOIN));
+        snprintf(buf, sizeof(buf), "x%d", coins);
+        drawStr(SCR_W - 96, 22, buf, C(CCOIN), 2);
+
+        // ── Speed ─────────────────────────────────────────────────────────────
+        float kmh = fabsf(car.vel.x) * 0.036f;
+        snprintf(buf, sizeof(buf), "%.0f km/h", kmh);
+        drawStr(SCR_W - 195, SCR_H - 36, buf, C(CMUTE), 2);
+
+        // ── Best distance ─────────────────────────────────────────────────────
+        if (bestDist > 0) {
+            snprintf(buf, sizeof(buf), "BEST %.0fm", bestDist);
+            drawStr(SCR_W - 195, SCR_H - 58, buf, C(CCOIN), 2);
+        }
+
+        // ── Difficulty label ──────────────────────────────────────────────────
+        // Colour shifts from green → yellow → orange → red → purple as harder
+        static const uint32_t TIER_COLS[5] = {
+            C(80,  200,  80,  255),   // FLAT    — green
+            C(160, 220,  60,  255),   // EASY    — yellow-green
+            C(240, 180,  40,  255),   // MEDIUM  — amber
+            C(230,  80,  50,  255),   // HARD    — red-orange
+            C(180,  60, 220,  255),   // EXTREME — purple
+        };
+        int tidx = ter.currentTierIdx;
+        uint32_t tcol = TIER_COLS[tidx];
+        const char* tname = ter.currentTierName;
+        int tw = strWidth(tname, 2);
+        // Dark pill background
+        fillRect(SCR_W/2 - tw/2 - 8, SCR_H - 48, tw + 16, 26, C(0,0,0,160));
+        drawStr(SCR_W/2 - tw/2, SCR_H - 45, tname, tcol, 2);
+
+        // ── Flip warning ──────────────────────────────────────────────────────
+        if (car.flipTimer > 0.4f && !car.dead) {
+            int fw = strWidth("FLIPPING!", 3);
+            drawStr(SCR_W/2 - fw/2, SCR_H/2 - 24, "FLIPPING!", C(220, 75, 42), 3);
+        }
+
+        // ── Milestone flash (tier change) ─────────────────────────────────────
+        if (milestoneTimer > 0 && milestoneBuf[0] != 0) {
+            // Fade out in last second
+            float alpha = milestoneTimer < 1.0f ? milestoneTimer : 1.0f;
+            uint8_t a = (uint8_t)(255 * alpha);
+            int mw = strWidth(milestoneBuf, 3);
+            // Background pill
+            for (int py = SCR_H/2 - 60; py < SCR_H/2 - 10; py++)
+                for (int px = SCR_W/2 - mw/2 - 16; px < SCR_W/2 + mw/2 + 16; px++)
+                    spxa(px, py, 0, 0, 0, (uint8_t)(160 * alpha));
+            // Tier colour text
+            static const uint32_t MC[5] = {
+                C(80,200,80,255), C(160,220,60,255),
+                C(240,180,40,255), C(230,80,50,255), C(180,60,220,255)
+            };
+            drawStr(SCR_W/2 - mw/2, SCR_H/2 - 54, milestoneBuf, MC[lastTierIdx], 3);
+        }
+
+        // ── Controls hint (first 5 seconds) ───────────────────────────────────
+        if (gameTime < 5.0f) {
+            float fade = gameTime < 3.5f ? 1.0f : (5.0f - gameTime) / 1.5f;
+            uint8_t a = (uint8_t)(200 * fade);
+            const char* hint = "D=GAS  A=BRAKE  R=RESTART";
+            int hw = strWidth(hint, 2);
+            // Dark background strip
+            for (int y = SCR_H-44; y < SCR_H-18; y++)
+                for (int x = SCR_W/2 - hw/2 - 8; x < SCR_W/2 + hw/2 + 8; x++)
+                    spxa(x, y, 0, 0, 0, 100);
+            drawStr(SCR_W/2 - hw/2, SCR_H - 40, hint,
+                    C(175,162,135,a), 2);
+        }
+
+        // ── Gas/brake indicator ────────────────────────────────────────────────
+        if (kGas) {
+            fillRect(SCR_W-118, SCR_H-44, 108, 26, C(45, 170, 65, 200));
+            drawStr(SCR_W-114, SCR_H-41, "  GAS", C(20,20,20), 2);
+        } else if (kBrake) {
+            fillRect(SCR_W-118, SCR_H-44, 108, 26, C(185, 60, 42, 200));
+            drawStr(SCR_W-114, SCR_H-41, "BRAKE", C(20,20,20), 2);
+        }
+    }
+
+    void drawGameOver() {
+        // Dim overlay
+        for (int y = 0; y < SCR_H; y++)
+            for (int x = 0; x < SCR_W; x++)
+                spxa(x, y, 0, 0, 0, 155);
+
+        const char* reason = car.fuel < 0.1f ? "OUT OF FUEL!" : "CRASHED!";
+        int rw = strWidth(reason, 4);
+        drawStr(SCR_W/2 - rw/2, SCR_H/2 - 90, reason, C(255, 80, 50), 4);
+
+        char buf[64];
+        snprintf(buf, sizeof(buf), "DISTANCE: %.0fm", dist);
+        int dw = strWidth(buf, 2);
+        drawStr(SCR_W/2 - dw/2, SCR_H/2 - 10, buf, C(CTXT), 2);
+
+        snprintf(buf, sizeof(buf), "COINS: %d", coins);
+        int cw = strWidth(buf, 2);
+        drawStr(SCR_W/2 - cw/2, SCR_H/2 + 22, buf, C(CCOIN), 2);
+
+        if (bestDist > 0) {
+            snprintf(buf, sizeof(buf), "BEST: %.0fm", bestDist);
+            int bw2 = strWidth(buf, 2);
+            drawStr(SCR_W/2 - bw2/2, SCR_H/2 + 54, buf, C(175,162,135,255), 2);
+        }
+        const char* retry = "PRESS R TO PLAY AGAIN";
+        int pw = strWidth(retry, 2);
+        drawStr(SCR_W/2 - pw/2, SCR_H/2 + 82, retry, C(CMUTE), 2);
+    }
+
+    // ── Render frame ──────────────────────────────────────────────────────────
+    void render() {
+        if (!lockBuffer()) {
+            fprintf(stderr, "lockBuffer failed\n");
+            return;
+        }
+
+        drawSky();
+        drawTerrain();
+        drawParticles();
+        drawPickups();
+        if (!car.dead) drawCar();
+        drawHUD();
+        if (car.dead) drawGameOver();
+
+        flipBuffer();
+    }
+
+    // ── Main loop ─────────────────────────────────────────────────────────────
+    void run() {
+        struct timeval prev, now;
+        gettimeofday(&prev, nullptr);
+        fprintf(stderr, "Game loop starting\n");
+
+        while (running) {
+            handleEvents();
+
+            gettimeofday(&now, nullptr);
+            float dt = (float)(now.tv_sec  - prev.tv_sec) +
+                       (float)(now.tv_usec - prev.tv_usec) * 1e-6f;
+            if (dt > 0.05f) dt = 0.05f;   // cap at 50ms (20 FPS minimum)
+            if (dt < 0.001f) dt = 0.001f; // prevent zero/negative dt
+            prev = now;
+
+            update(dt);
+            render();
+        }
+        fprintf(stderr, "Game loop ended\n");
+    }
+
+    // ── Cleanup ───────────────────────────────────────────────────────────────
+    void cleanup() {
+        if (sev)  screen_destroy_event(sev);
+        if (swin) screen_destroy_window(swin);
+        if (sctx) screen_destroy_context(sctx);
+    }
+};
+
+// ─── Entry point ──────────────────────────────────────────────────────────────
+int main(int argc, char* argv[]) {
+    (void)argc; (void)argv;
+    srand((unsigned)time(nullptr));
+    Game g;
+    if (!g.init()) {
+        fprintf(stderr, "Initialization failed\n");
+        g.cleanup();
+        return 1;
+    }
+    g.run();
+    g.cleanup();
+    return 0;
+}
